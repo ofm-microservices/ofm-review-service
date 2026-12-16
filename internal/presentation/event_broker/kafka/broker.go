@@ -23,12 +23,13 @@ import (
 )
 
 type broker struct {
-	brokers    []string
-	group      string
-	deadLetter string
-	mu         sync.Mutex
-	readers    []*kafka.Reader
-	db         *sqlx.DB
+	brokers      []string
+	group        string
+	deadLetter   string
+	mu           sync.Mutex
+	readers      []*kafka.Reader
+	retryWorkers resilience.KafkaRetryQueueWorkers
+	db           *sqlx.DB
 }
 
 // NewBroker constructs the Kafka broker used by review-service projections and events.
@@ -74,10 +75,8 @@ func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerCon
 	if group == "" && strings.HasPrefix(cfg.Subject, "migration.recovery.commands.") {
 		group = "review-service-recovery"
 	}
-	go func() {
-		_ = (resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: group, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}).Run(ctx)
-	}()
-	r := kafka.NewReader(kafka.ReaderConfig{Brokers: b.brokers, Topic: cfg.Subject, GroupID: group, MinBytes: 1, MaxBytes: 10e6, MaxWait: 50 * time.Millisecond})
+	b.retryWorkers.Start(ctx, resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: group, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}, nil)
+	r := kafka.NewReader(kafkaprop.ConsumerReaderConfig(kafka.ReaderConfig{Brokers: b.brokers, Topic: cfg.Subject, GroupID: group, MinBytes: 1, MaxBytes: 10e6, MaxWait: 50 * time.Millisecond}))
 	b.mu.Lock()
 	b.readers = append(b.readers, r)
 	b.mu.Unlock()
@@ -101,7 +100,15 @@ func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerCon
 		}
 		payload, _, unwrapErr := commonevents.Unwrap(msg.Value)
 		if unwrapErr != nil {
-			return b.deadLetterMessage(ctx, cfg.Subject, msg, attempts, unwrapErr)
+			if err := resilience.CommitAfterDeadLetter(ctx,
+				func(commitCtx context.Context) error {
+					return b.deadLetterMessage(commitCtx, cfg.Subject, msg, attempts, unwrapErr)
+				},
+				func(commitCtx context.Context) error { return r.CommitMessages(commitCtx, msg) },
+			); err != nil {
+				return err
+			}
+			continue
 		}
 		transportkafka.Consumed(cfg.Subject, msg.Partition, msg.Offset, attempts, payload)
 		if strings.HasPrefix(cfg.Subject, "migration.recovery.commands.") {
@@ -122,7 +129,15 @@ func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerCon
 				}
 				continue
 			}
-			return b.deadLetterMessage(ctx, cfg.Subject, msg, attempts, handlerErr)
+			if err := resilience.CommitAfterDeadLetter(ctx,
+				func(commitCtx context.Context) error {
+					return b.deadLetterMessage(commitCtx, cfg.Subject, msg, attempts, handlerErr)
+				},
+				func(commitCtx context.Context) error { return r.CommitMessages(commitCtx, msg) },
+			); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := r.CommitMessages(ctx, msg); err != nil {
 			return err
